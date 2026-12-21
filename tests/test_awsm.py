@@ -342,6 +342,24 @@ test "$AWS_ACCESS_KEY_ID" = OLD_ACCESS || exit 11
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_color_options_and_profile_aliases_work_through_shell_hook(self):
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                result = self.run_shell(
+                    shell,
+                    """awsm --color always dev || exit 10
+test "$AWSM_PROFILE" = dev || exit 11
+awsm --no-color profile >/dev/null || exit 12
+test "$AWSM_PROFILE" = dev || exit 13
+awsm --color=never dev || exit 14
+test "$AWSM_PROFILE" = dev || exit 15
+awsm off || exit 16
+""",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Active", result.stderr)
+                self.assertIn("Terminal credentials cleared", result.stderr)
+
     def test_login_progress_never_enters_exports(self):
         result = self.run_shell(
             "bash",
