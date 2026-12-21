@@ -331,7 +331,13 @@ provider portal URL. AWS federation can reject ineligible credential sessions.
 A sign-in URL from federation is a secret, including when printed with `--url`.
 Browser and terminal sessions are separate and may require separate sign-in.
 
-If SSO config contains an issuer URL, pass the actual access portal URL:
+Identity Center issuer URLs (`https://identitycenter.amazonaws.com/ssoins-…`)
+are automatically mapped to the regional access portal using `sso_region`.
+This works in the interactive browser action and `awsm console` without changing
+`sso_start_url` or your CLI login configuration. See the
+[AWS shortcut URL format](https://docs.aws.amazon.com/singlesignon/latest/userguide/createshortcutlink.html).
+
+For other issuer formats or a custom portal, pass the actual access portal URL:
 
 ```bash
 awsm console dev --portal-url 'https://example.awsapps.com/start'

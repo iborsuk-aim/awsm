@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 COLOR_MODE = ContextVar("awsm_color", default=None)
 COLORS = {
     "red": "31",
@@ -1350,6 +1350,22 @@ def console_url(name, destination=None, portal_url=None):
             "No SSO start URL. Supply --portal-url with your AWS access portal URL."
         )
     parsed = validate_https(portal)
+    if parsed.hostname == "identitycenter.amazonaws.com":
+        instance = re.fullmatch(r"/(ssoins-[a-z0-9]{16})/?", parsed.path)
+        region = sso.get("sso_region", "")
+        if (
+            not instance
+            or not re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d+", region)
+            or region.startswith("cn-")
+            or parsed.port is not None
+            or parsed.query
+        ):
+            raise AwsmError(
+                "Cannot resolve this SSO issuer URL without a valid instance ID and SSO region. "
+                "Supply --portal-url with the AWS access portal URL."
+            )
+        portal = f"https://{instance[1]}.portal.{region}.app.aws"
+        parsed = validate_https(portal)
     if parsed.hostname.startswith("oidc."):
         raise AwsmError(
             "This is an SSO issuer URL. Supply --portal-url with the AWS access portal URL."

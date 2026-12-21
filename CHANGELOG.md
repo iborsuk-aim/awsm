@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 — 2026-12-21
+
+- Fix browser access for Identity Center issuer URLs by deriving the regional
+  access portal from the instance ID and SSO region, preserving CLI configuration.
+- Reject incomplete issuer configuration with an actionable portal override hint.
+
 ## 0.4.0 — 2026-12-21
 
 - Open a keyboard-driven profile table when running `awsm` interactively.
