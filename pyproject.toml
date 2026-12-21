@@ -19,7 +19,7 @@ classifiers = [
 awsm = "awsm:main"
 
 [project.optional-dependencies]
-dev = ["ruff==0.17.8", "coverage>=7,<8", "build>=1.2,<2", "twine>=6,<7"]
+dev = ["ruff==0.17.8", "coverage>=7,<8", "build>=1.2,<2", "twine>=6,<8"]
 
 [project.urls]
 Homepage = "https://github.com/iborsuk-aim/awsm"
