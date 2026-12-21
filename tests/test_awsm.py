@@ -52,7 +52,15 @@ class AwsmTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         config = self.root / "config"
         config.write_text(CONFIG)
-        self.env = patch.dict(os.environ, {"AWS_CONFIG_FILE": str(config)}, clear=True)
+        self.env = patch.dict(
+            os.environ,
+            {
+                "AWS_CONFIG_FILE": str(config),
+                "AWS_SHARED_CREDENTIALS_FILE": str(self.root / "credentials"),
+                "HOME": str(self.root),
+            },
+            clear=True,
+        )
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -62,10 +70,10 @@ class AwsmTests(unittest.TestCase):
             self.assertEqual(profile["sso_account_id"], "123456789012")
             self.assertIn("awsapps.com", sso["sso_start_url"])
 
-    def test_unknown_and_non_sso_profiles_rejected(self):
-        for name in ("missing", "keys"):
-            with self.assertRaises(awsm.AwsmError):
-                awsm.profile_settings(name)
+    def test_unknown_profile_rejected_and_other_profiles_accepted(self):
+        with self.assertRaises(awsm.AwsmError):
+            awsm.profile_settings("missing")
+        self.assertEqual(awsm.profile_settings("keys")[0]["region"], "us-east-1")
 
     def test_missing_sso_session_rejected(self):
         config = awsm.read_config()
@@ -109,7 +117,9 @@ class AwsmTests(unittest.TestCase):
 
     def test_missing_token_rejected(self):
         with patch.object(
-            awsm, "aws", return_value='{"AccessKeyId":"x","SecretAccessKey":"y"}'
+            awsm,
+            "aws",
+            return_value='{"AccessKeyId":"ASIAEXAMPLE","SecretAccessKey":"y"}',
         ):
             with self.assertRaisesRegex(awsm.AwsmError, "SessionToken"):
                 awsm.credentials("dev")
@@ -160,7 +170,9 @@ class AwsmTests(unittest.TestCase):
     def test_login_and_global_logout_commands(self):
         with patch.object(awsm, "aws") as run, redirect_stdout(io.StringIO()):
             self.assertEqual(awsm.main(["login", "dev"]), 0)
-            run.assert_called_once_with(["sso", "login", "--profile", "dev"])
+            run.assert_called_once_with(
+                ["sso", "login", "--profile", "dev"], stdout=None
+            )
             run.reset_mock()
             self.assertEqual(awsm.main(["logout"]), 0)
             run.assert_called_once_with(["sso", "logout"])
@@ -211,12 +223,12 @@ class AwsmTests(unittest.TestCase):
             self.assertEqual(awsm.main(["status", "dev"]), 0)
             self.assertTrue(run.call_args.kwargs["clean"])
 
-    def test_profiles_excludes_non_sso(self):
+    def test_profiles_includes_all_auth_types(self):
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(awsm.main(["profiles"]), 0)
         self.assertIn("dev\t", output.getvalue())
-        self.assertNotIn("keys", output.getvalue())
+        self.assertIn("keys\tprovider-chain", output.getvalue())
 
     def test_browser_open_failure_is_actionable(self):
         error = io.StringIO()
