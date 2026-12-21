@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 COLOR_MODE = ContextVar("awsm_color", default=None)
 COLORS = {
     "red": "31",
@@ -471,7 +471,7 @@ def pause_menu():
     input()
 
 
-def delete_menu(name):
+def delete_menu(name, *, pause=True):
     choices = [
         {
             "id": "both",
@@ -510,7 +510,8 @@ def delete_menu(name):
             "warning",
             "Current terminal exports are unchanged. Use awsm off to clear them.",
         )
-    pause_menu()
+    if pause:
+        pause_menu()
 
 
 def profile_menu(shell_output=None):
@@ -1441,11 +1442,30 @@ awsm() {
         *) __AWSM__ --color "$_awsm_color" "$@" ;;
       esac
       ;;
-    -*|menu|new|print|console|login|logout|profile|profiles|list|ls|status|init|setup|configure|templates|token)
+    -*|menu|new|print|console|browser|delete|login|logout|profile|profiles|list|ls|status|init|setup|configure|templates|token)
       __AWSM__ "$@"
       ;;
     *)
-      _awsm_exports=$(__AWSM__ use --shell-hook "$@") || return $?
+      local _awsm_target
+      case "${2:-}" in
+        login|use|activate)
+          _awsm_target="$1"
+          local _awsm_action="$2"
+          shift 2
+          if [ "$_awsm_action" = login ]; then
+            _awsm_exports=$(__AWSM__ use --shell-hook "$_awsm_target" --login "$@") || return $?
+          else
+            _awsm_exports=$(__AWSM__ use --shell-hook "$_awsm_target" "$@") || return $?
+          fi
+          ;;
+        ''|-*)
+          _awsm_exports=$(__AWSM__ use --shell-hook "$@") || return $?
+          ;;
+        *)
+          __AWSM__ "$@"
+          return $?
+          ;;
+      esac
       eval "$_awsm_exports" || return $?
       __AWSM__ _active
       ;;
@@ -1457,7 +1477,8 @@ awsm() {
 def parser():
     p = argparse.ArgumentParser(
         description="Quick AWS profile setup and terminal/browser sessions.",
-        epilog="Shortcut: awsm PROFILE is equivalent to awsm use PROFILE.",
+        epilog="Shortcuts: awsm PROFILE [login|print|browser|delete|use|status|logout]. "
+        "A profile alone activates terminal credentials; PROFILE login signs in and activates.",
     )
     p.add_argument("--version", action="version", version=f"awsm {__version__}")
     p.add_argument(
@@ -1483,7 +1504,11 @@ def parser():
             "console": "Open the profile's AWS browser console",
             "status": "Show identity without printing credentials",
         }
-        cmd = commands.add_parser(name, help=descriptions[name])
+        cmd = commands.add_parser(
+            name,
+            aliases=["browser"] if name == "console" else [],
+            help=descriptions[name],
+        )
         cmd.add_argument(
             "profile", nargs="?", help="Defaults to AWS_PROFILE, then default"
         )
@@ -1516,6 +1541,13 @@ def parser():
                 "--portal-url",
                 help="AWS access portal URL, if config uses an issuer URL",
             )
+    delete = commands.add_parser(
+        "delete",
+        help="Choose whether to remove a profile from config or both AWS files",
+    )
+    delete.add_argument(
+        "profile", help="Saved profile to remove; opens a scope selector"
+    )
     profiles = commands.add_parser(
         "profiles",
         aliases=["profile", "list", "ls"],
@@ -1649,6 +1681,8 @@ def run(argv):
         "use",
         "print",
         "console",
+        "browser",
+        "delete",
         "login",
         "logout",
         "profiles",
@@ -1668,7 +1702,28 @@ def run(argv):
     if argv and argv[0] in ("activate", "deactivate"):
         argv[0] = {"activate": "use", "deactivate": "off"}[argv[0]]
     if argv and not argv[0].startswith("-") and argv[0] not in known:
-        argv.insert(0, "use")
+        if len(argv) > 1 and not argv[1].startswith("-"):
+            actions = {
+                "login": "use",
+                "use": "use",
+                "activate": "use",
+                "print": "print",
+                "browser": "console",
+                "console": "console",
+                "delete": "delete",
+                "status": "status",
+                "logout": "logout",
+            }
+            action = argv[1]
+            if action not in actions:
+                parser().error(
+                    f"Unknown profile action {action!r}. Choose: {', '.join(actions)}"
+                )
+            argv = [actions[action], argv[0], *argv[2:]]
+            if action == "login":
+                argv.append("--login")
+        else:
+            argv.insert(0, "use")
     args = parser().parse_args(argv)
     name = getattr(args, "profile", None) or os.environ.get("AWS_PROFILE", "default")
     try:
@@ -1712,6 +1767,17 @@ def run(argv):
             print("unset " + " ".join(SESSION_VARS))
         elif args.command in ("profiles", "profile", "list", "ls"):
             list_profiles(args.format)
+        elif args.command == "delete":
+            if (
+                not (interactive(sys.stdin) and interactive(sys.stdout))
+                or os.environ.get("TERM") == "dumb"
+            ):
+                raise AwsmError(
+                    "Profile deletion needs an interactive terminal to select config only or both files."
+                )
+            if name not in {row["name"] for row in profile_rows()}:
+                raise AwsmError(f"Unknown profile {name!r}; nothing was deleted.")
+            delete_menu(name, pause=False)
         elif args.command == "login":
             notice("info", f"Signing in · {name}")
             login_profile(name)
@@ -1765,7 +1831,7 @@ def run(argv):
                     "Exports printed; shell activation is not enabled.",
                     hint='eval "$(awsm init zsh)"  # use bash for a bash terminal',
                 )
-        elif args.command == "console":
+        elif args.command in ("console", "browser"):
             url = console_url(name, args.destination, args.portal_url)
             if args.url:
                 print(url)

@@ -280,6 +280,27 @@ ordinary errors; consult [SECURITY.md](SECURITY.md) for crash/concurrency limits
 `setup` saves a profile; it does not activate the current terminal. Run
 `awsm PROFILE` afterward. `awsm configure` is an alias for `awsm setup`.
 
+## Profile-first actions
+
+```bash
+awsm quick                   # Activate credentials in this terminal
+awsm quick login             # Sign in if needed, then activate this terminal
+awsm quick print             # Print shell exports without changing this terminal
+awsm quick print --format json
+awsm quick browser           # Open the browser console
+awsm quick browser --url      # Print the console URL
+awsm quick delete            # Choose config only, both AWS files, or Cancel
+awsm quick status            # Inspect the profile's AWS identity
+```
+
+Refresh the shell function after upgrading: `eval "$(command awsm init zsh)"`
+(use `bash` for bash). Terminal activation requires this shell integration.
+`awsm PROFILE login` activates after authentication; `awsm login PROFILE` only
+performs authentication. Browser, print, and delete never activate credentials.
+Deletion requires an interactive terminal and defaults to Cancel.
+Command-first forms still work. For profiles named like commands, use explicit
+forms such as `awsm use login`, `awsm print login`, or `awsm delete login`.
+
 ## Daily commands
 
 ```bash

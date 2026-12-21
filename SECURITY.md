@@ -8,7 +8,7 @@ minimal issue asking for a private contact channel, without including exploit
 details or credentials. Never attach AWS access keys, session tokens, cached
 SSO files, or terminal output containing credentials to a public issue.
 
-Version 0.4.x is the current supported release line. This is a community project
+Version 0.5.x is the current supported release line. This is a community project
 with no guaranteed response time or security support SLA.
 
 ## Credential handling

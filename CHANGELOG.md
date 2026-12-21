@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 — 2026-12-21
+
+- Add profile-first actions: `awsm PROFILE login|print|browser|delete|use|status|logout`.
+- Make profile-first login sign in and activate the calling shell; preserve the
+  authentication-only command-first login behavior.
+- Add `browser` as a console alias and expose scoped deletion directly in the CLI.
+- Preserve shell credentials when running print, browser, delete, and status.
+
 ## 0.4.1 — 2026-12-21
 
 - Fix browser access for Identity Center issuer URLs by deriving the regional
