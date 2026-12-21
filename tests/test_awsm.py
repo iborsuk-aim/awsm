@@ -104,6 +104,48 @@ class AwsmTests(unittest.TestCase):
         )
         self.assertIn("app.aws/#/console", url)
 
+    def test_identity_center_issuer_uses_regional_portal_without_config_changes(self):
+        path = Path(os.environ["AWS_CONFIG_FILE"])
+        for trailing in ("", "/", "/#/"):
+            config = CONFIG.replace(
+                "https://example.awsapps.com/start",
+                "https://identitycenter.amazonaws.com/ssoins-1234567890abcdef"
+                + trailing,
+            )
+            path.write_text(config)
+            url = awsm.console_url("dev")
+            self.assertTrue(
+                url.startswith(
+                    "https://ssoins-1234567890abcdef.portal.eu-west-1.app.aws/#/console?"
+                )
+            )
+            self.assertIn("role_name=Developer%2BTools", url)
+            self.assertEqual(path.read_text(), config)
+            self.assertTrue(
+                awsm.console_url(
+                    "dev", portal_url="https://custom.awsapps.com/start"
+                ).startswith("https://custom.awsapps.com/start/#/console?")
+            )
+
+    def test_incomplete_identity_center_issuer_has_override_hint(self):
+        for instance, region in (
+            ("ssoins-invalid", "eu-west-1"),
+            ("ssoins-1234567890abcdef", ""),
+            ("ssoins-1234567890abcdef", "eu-west-1.evil.example"),
+            ("ssoins-1234567890abcdef", "cn-north-1"),
+        ):
+            with self.subTest(instance=instance, region=region):
+                config = CONFIG.replace(
+                    "https://example.awsapps.com/start",
+                    "https://identitycenter.amazonaws.com/" + instance,
+                )
+                config = config.replace(
+                    "sso_region = eu-west-1", "sso_region = " + region
+                )
+                Path(os.environ["AWS_CONFIG_FILE"]).write_text(config)
+                with self.assertRaisesRegex(awsm.AwsmError, "--portal-url"):
+                    awsm.console_url("dev")
+
     def test_invalid_portals_and_destinations_rejected(self):
         for portal in (
             "http://example.com",
