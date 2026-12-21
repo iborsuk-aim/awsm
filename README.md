@@ -9,6 +9,8 @@ SSO, console login, external identity helpers, OIDC, and workload credentials.
 One Python file; no runtime dependencies beyond AWS CLI v2.
 
 ```bash
+awsm                                 # Pick a profile, then an action
+awsm new                             # Pick a template and create a profile
 awsm setup quick --template session   # Save access key + secret + token
 awsm quick                           # Activate this terminal
 awsm print quick                     # Print exports for another terminal
@@ -63,6 +65,82 @@ use `eval "$(python3 awsm.py init zsh)"` instead.
 A child process cannot modify its parent shell. This generated function applies
 quoted exports inside the current terminal. Without it, `awsm PROFILE` prints
 exports and a setup reminder. Rerun init after moving or reinstalling awsm.
+
+## Terminal UX
+
+Run `awsm` without arguments to open a keyboard-driven profile table:
+
+1. Move with **Up/Down** (or `j`/`k`), then press **Enter** to select a profile.
+2. Choose **Login / activate**, **Print credentials**, **Open browser console**,
+   or **Delete profile**. **Esc** or `q` goes back.
+3. Press `/` to search, `n` to create a profile, or `r` to reload the AWS files.
+
+Login signs in when the provider requires it, then closes the menu and activates
+the selected profile in the calling terminal through the shell hook. Make sure
+you have evaluated `awsm init` as shown above. Without the shell hook, the menu can
+sign in but cannot modify its parent environment and explains how to enable it.
+The temporary handoff file contains only the selected profile name, never keys
+or executable shell code, and is removed by the shell function.
+
+Print shows copyable exports, including secret values, outside the menu; press
+Enter when you are ready to return. Browser opens the selected profile's eligible
+console or provider portal. The list refreshes after an action.
+
+**Delete profile** opens a scope selector with Cancel selected initially:
+
+- **Config only** removes the profile section from config and keeps its saved
+  credentials. A credentials-only profile can therefore remain in the list.
+- **Config + saved credentials** removes that profile's sections from both files.
+
+Deletion uses private backups and the same write/rollback protections as setup.
+It leaves shared SSO sessions, unrelated profiles, AWS resources, and current
+terminal exports untouched. Other profiles using the deleted profile as a source
+may need reconfiguration. Use `awsm off` to clear active exports separately.
+
+Run **`awsm new`** to select one of the nine authentication templates, enter a
+profile name, then fill in its settings and hidden credentials. Temporary session
+credentials are the first template for quick setup. You can also use
+`awsm new work --region eu-west-1`, or supply `--template session` to skip the
+template picker. The same standard AWS files are used. Canceling the picker does
+not create a profile.
+
+In pipes, `awsm` shows the text quick-start instead of starting an interactive
+screen. Explicit `awsm menu` requires a real terminal. In an interactive terminal,
+`awsm profiles` shows an aligned table with a `*` beside the selected profile.
+`awsm profile`, `awsm list`, and `awsm ls` are aliases for the same list.
+Selection reflects the terminal environment; it does not claim that credentials
+or a cached login are valid.
+
+Colors convey status: cyan for activity and commands, green for successful
+activation, yellow for guidance, and red for errors. Auth types use distinct
+colors in the table. Successful activation reports the profile, auth type,
+region, presence of a session token, and expiration when available; it never
+prints the actual credentials. Expired sign-in errors suggest the exact
+`awsm PROFILE --login` command. Unknown profiles suggest setup or profile listing,
+and common command typos get a correction hint.
+
+```bash
+awsm --color always profiles      # Force ANSI colors
+awsm --no-color profiles          # Plain output
+NO_COLOR=1 awsm profiles          # Standard no-color environment setting
+awsm profiles --format json       # Structured profile metadata, no credentials
+awsm profiles --format tsv        # Script-friendly rows
+awsm profiles --format table      # Force the readable layout when piping
+awsm status --format json         # Structured identity output
+```
+
+`AWSM_COLOR=auto|always|never` sets the default. Automatic mode colors only TTY
+streams and respects `TERM=dumb`; `NO_COLOR` takes precedence over forced color.
+Profile lists default to TSV in pipes, and identity output defaults to JSON.
+Credential exports, credential-process JSON, shell initialization, and console
+URLs always keep stdout free of decorative text and ANSI styling. Progress and
+activation messages use stderr.
+
+After upgrading, refresh the shell function in existing terminals:
+
+```bash
+eval "$(command awsm init zsh)"
+```
 
 ## Quick profile setup
 

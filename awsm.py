@@ -3,6 +3,8 @@
 
 import argparse
 import configparser
+import curses
+import difflib
 import fcntl
 import getpass
 import io
@@ -10,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,10 +22,23 @@ import uuid
 import warnings
 import webbrowser
 from contextlib import ExitStack
+from contextvars import ContextVar
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
-__version__ = "0.2.0"
+__version__ = "0.4.0"
+COLOR_MODE = ContextVar("awsm_color", default=None)
+COLORS = {
+    "red": "31",
+    "green": "32",
+    "yellow": "33",
+    "blue": "34",
+    "magenta": "35",
+    "cyan": "36",
+    "dim": "2",
+    "bold": "1",
+}
 CREDENTIAL_VARS = (
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
@@ -41,6 +57,566 @@ SESSION_VARS = CREDENTIAL_VARS + (
 
 class AwsmError(Exception):
     """An actionable CLI error."""
+
+    def __init__(self, message, *, hint=None):
+        super().__init__(message)
+        self.hint = hint
+
+
+def interactive(stream):
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
+def interactive_stream():
+    return interactive(sys.stderr)
+
+
+def clean_text(value):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(value))
+
+
+def paint(value, color, stream=None):
+    stream = sys.stderr if stream is None else stream
+    value = clean_text(value)
+    mode = COLOR_MODE.get() or os.environ.get("AWSM_COLOR", "auto")
+    enabled = mode == "always" or (
+        mode == "auto" and interactive(stream) and os.environ.get("TERM") != "dumb"
+    )
+    if "NO_COLOR" in os.environ or mode == "never":
+        enabled = False
+    return f"\033[{COLORS[color]}m{value}\033[0m" if enabled else value
+
+
+def notice(kind, text, *, hint=None, stream=None):
+    stream = sys.stderr if stream is None else stream
+    icon, color = {
+        "success": ("✓", "green"),
+        "error": ("✗", "red"),
+        "warning": ("!", "yellow"),
+        "info": ("›", "cyan"),
+    }[kind]
+    lines = str(text).splitlines() or [""]
+    print(f"{paint(icon, color, stream)} {paint(lines[0], color, stream)}", file=stream)
+    for line in lines[1:]:
+        print(f"  {clean_text(line)}", file=stream)
+    if hint:
+        print(
+            f"  {paint('Next:', 'dim', stream)} {paint(hint, 'cyan', stream)}",
+            file=stream,
+        )
+
+
+def expiry_text(value):
+    if not value:
+        return None
+    try:
+        expiry = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if expiry.tzinfo is None:
+            return None
+        seconds = int((expiry - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if seconds <= 0:
+        return "Expired — reactivate with fresh credentials"
+    minutes = max(1, seconds // 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"Expires in {hours}h {minutes}m" if hours else f"Expires in {minutes}m"
+
+
+def active_summary():
+    name = os.environ.get("AWSM_PROFILE")
+    if not name or not os.environ.get("AWS_ACCESS_KEY_ID"):
+        return
+    try:
+        profile, _ = profile_settings(name)
+    except AwsmError:
+        profile = {}
+    notice("success", f"Active · {name}")
+    details = f"{profile_type(profile)}  ·  {os.environ.get('AWS_REGION') or profile.get('region') or 'region not set'}"
+    details += (
+        "  ·  key + secret + token"
+        if os.environ.get("AWS_SESSION_TOKEN")
+        else "  ·  key + secret"
+    )
+    print("  " + paint(details, "dim"), file=sys.stderr)
+    expiration = expiry_text(os.environ.get("AWS_CREDENTIAL_EXPIRATION"))
+    if expiration:
+        print(
+            "  "
+            + paint(
+                expiration, "yellow" if expiration.startswith("Expired") else "dim"
+            ),
+            file=sys.stderr,
+        )
+
+
+def welcome():
+    print(paint("awsm", "bold", sys.stdout) + "  AWS profiles & sessions")
+    selected = os.environ.get("AWS_PROFILE")
+    print(paint(f"Selected: {selected or 'none'}", "dim", sys.stdout))
+    print()
+    for command, description in (
+        ("awsm profiles", "List profiles and auth types"),
+        ("awsm setup quick --template session", "Save access key, secret and token"),
+        ("awsm <profile>", "Activate credentials in this terminal"),
+        ("awsm <profile> --login", "Sign in, then activate"),
+        ("awsm console <profile>", "Open the browser console"),
+        ("awsm off", "Clear terminal credentials"),
+    ):
+        print(f"  {paint(command.ljust(38), 'cyan', sys.stdout)} {description}")
+    print(
+        "\n"
+        + paint(
+            'Shell setup: eval "$(awsm init zsh)"  ·  Help: awsm --help',
+            "dim",
+            sys.stdout,
+        )
+    )
+
+
+def list_profiles(output_format="auto"):
+    rows = profile_rows()
+    if output_format == "auto":
+        output_format = "table" if interactive(sys.stdout) else "tsv"
+    if output_format == "json":
+        print(json.dumps(rows, indent=2))
+        return
+    if output_format == "tsv":
+        for row in rows:
+            print(
+                f"{clean_text(row['name'])}\t{clean_text(row['auth'])}\t{clean_text(row['region'])}"
+            )
+        return
+    print(
+        paint("AWS profiles", "bold", sys.stdout)
+        + paint(f"  {len(rows)} configured", "dim", sys.stdout)
+    )
+    if not rows:
+        notice(
+            "info",
+            "No profiles yet.",
+            hint="awsm new",
+            stream=sys.stdout,
+        )
+        return
+    name_width = max(7, *(len(clean_text(row["name"])) for row in rows))
+    auth_width = max(4, *(len(row["auth"]) for row in rows))
+    header = f"  {'PROFILE':<{name_width}}  {'AUTH':<{auth_width}}  REGION"
+    print("\n" + paint(header, "dim", sys.stdout))
+    for row in rows:
+        marker = paint("*", "green", sys.stdout) if row["selected"] else " "
+        label = clean_text(row["name"]).ljust(name_width)
+        auth = row["auth"].ljust(auth_width)
+        auth_color = (
+            "yellow"
+            if row["auth"] == "access-key"
+            else "magenta"
+            if row["auth"] in ("sso", "mfa")
+            else "cyan"
+        )
+        print(
+            f"{marker} {paint(label, 'green' if row['selected'] else 'bold', sys.stdout)}  {paint(auth, auth_color, sys.stdout)}  {paint(row['region'], 'dim', sys.stdout)}"
+        )
+    print(
+        "\n"
+        + paint(
+            "* selected in this terminal · login is checked during activation",
+            "dim",
+            sys.stdout,
+        )
+    )
+    print(
+        paint(
+            "Use: awsm <profile>   Sign in: awsm <profile> --login", "dim", sys.stdout
+        )
+    )
+
+
+def profile_rows():
+    config = read_config()
+    stored = read_ini(aws_paths()[1])
+    names = {
+        "default" if section == "default" else section[8:]
+        for section in config.sections()
+        if section == "default" or section.startswith("profile ")
+    }
+    names.update(stored.sections())
+    rows = []
+    for name in sorted(names):
+        section = "default" if name == "default" else f"profile {name}"
+        profile = dict(config[section]) if section in config else {}
+        if name in stored:
+            profile.update(dict(stored[name]))
+        rows.append(
+            {
+                "name": name,
+                "auth": profile_type(profile),
+                "region": profile.get("region", "-"),
+                "selected": name == os.environ.get("AWS_PROFILE"),
+            }
+        )
+    return rows
+
+
+def select_menu(title, items, *, columns=(), description="", initial=0, shortcuts=None):
+    """Arrow-key picker. Each item exposes only display metadata, never credentials."""
+    if (
+        not interactive(sys.stdin)
+        or not interactive(sys.stdout)
+        or os.environ.get("TERM") == "dumb"
+    ):
+        raise AwsmError(
+            "This menu needs an interactive terminal.",
+            hint="Use awsm profiles or awsm setup PROFILE --template session in scripts.",
+        )
+    shortcuts = shortcuts or {}
+
+    def screen(window):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        window.keypad(True)
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(30)
+        accent, selected_style = curses.A_BOLD, curses.A_REVERSE | curses.A_BOLD
+        if (
+            curses.has_colors()
+            and "NO_COLOR" not in os.environ
+            and (COLOR_MODE.get() or os.environ.get("AWSM_COLOR")) != "never"
+        ):
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                background = -1
+            except curses.error:
+                background = curses.COLOR_BLACK
+            curses.init_pair(1, curses.COLOR_CYAN, background)
+            curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            accent = curses.color_pair(1) | curses.A_BOLD
+            selected_style = curses.color_pair(2) | curses.A_BOLD
+        position, search, filtering = initial, "", False
+        while True:
+            height, width = window.getmaxyx()
+            window.erase()
+
+            def line(y, x, text, attributes=0, height=height, width=width):
+                if 0 <= y < height and 0 <= x < width - 1:
+                    try:
+                        window.addnstr(
+                            y, x, clean_text(text), max(0, width - x - 1), attributes
+                        )
+                    except curses.error:
+                        pass
+
+            if height < 10 or width < 45:
+                line(0, 0, "Resize terminal (at least 45 x 10), or press q.", accent)
+                window.refresh()
+                if window.get_wch() in ("q", "\x1b"):
+                    return None
+                continue
+            visible = [
+                item
+                for item in items
+                if not search or search.casefold() in " ".join(item["cells"]).casefold()
+            ]
+            position = min(max(0, position), max(0, len(visible) - 1))
+            line(1, 2, "awsm  /  " + title, accent)
+            line(2, 2, description, curses.A_DIM)
+            line(
+                3,
+                2,
+                ("Search: " + search + ("_" if filtering else ""))
+                if search or filtering
+                else "",
+            )
+            widths = []
+            count = max((len(item["cells"]) for item in items), default=1)
+            for column in range(count):
+                desired = max(
+                    [len(columns[column]) if column < len(columns) else 0]
+                    + [
+                        len(clean_text(item["cells"][column]))
+                        for item in items
+                        if column < len(item["cells"])
+                    ]
+                )
+                widths.append(min(desired, 30 if column == 0 else 18))
+
+            def row_text(cells, widths=widths):
+                rendered = []
+                for index, value in enumerate(cells):
+                    value = clean_text(value)
+                    if index < len(cells) - 1:
+                        value = value[: widths[index]].ljust(widths[index])
+                    rendered.append(value)
+                return "  ".join(rendered)
+
+            line(4, 4, row_text(columns), curses.A_DIM)
+            capacity = max(1, height - 9)
+            offset = max(0, position - capacity + 1)
+            for index, item in enumerate(
+                visible[offset : offset + capacity], start=offset
+            ):
+                chosen = index == position
+                line(
+                    5 + index - offset,
+                    2,
+                    ("> " if chosen else "  ") + row_text(item["cells"]),
+                    selected_style if chosen else 0,
+                )
+            if not visible:
+                line(5, 4, "No matches. Press Esc to clear the search.", curses.A_DIM)
+            navigation = "Up/Down move   Enter select   / search   Esc/q back"
+            if "n" in shortcuts:
+                navigation += "   n new   r refresh"
+            line(height - 3, 2, navigation, curses.A_DIM)
+            line(
+                height - 2,
+                2,
+                f"{position + 1 if visible else 0}/{len(visible)}",
+                accent,
+            )
+            window.refresh()
+            key = window.get_wch()
+            if key == curses.KEY_RESIZE:
+                continue
+            if key == "\x1b":
+                if filtering or search:
+                    search, filtering, position = "", False, 0
+                    continue
+                return None
+            if filtering:
+                if key in ("\n", "\r", curses.KEY_ENTER):
+                    filtering = False
+                elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    search, position = search[:-1], 0
+                elif isinstance(key, str) and key.isprintable():
+                    search, position = search + key, 0
+                continue
+            if key in ("q", "Q"):
+                return None
+            if key in shortcuts:
+                return shortcuts[key]
+            if key == "/":
+                filtering = True
+            elif key in (curses.KEY_UP, "k"):
+                position = (position - 1) % max(1, len(visible))
+            elif key in (curses.KEY_DOWN, "j", "\t"):
+                position = (position + 1) % max(1, len(visible))
+            elif key == curses.KEY_HOME:
+                position = 0
+            elif key == curses.KEY_END:
+                position = max(0, len(visible) - 1)
+            elif key == curses.KEY_NPAGE:
+                position = min(max(0, len(visible) - 1), position + capacity)
+            elif key == curses.KEY_PPAGE:
+                position = max(0, position - capacity)
+            elif key in ("\n", "\r", curses.KEY_ENTER) and visible:
+                return visible[position]["id"]
+
+    try:
+        return curses.wrapper(screen)
+    except curses.error as exc:
+        raise AwsmError(
+            "Could not initialize the terminal picker.",
+            hint="Use awsm profiles or check your TERM setting.",
+        ) from exc
+
+
+def write_menu_selection(path, name):
+    """The shell handoff contains only a profile name, never keys or shell code."""
+    if any(character in name for character in "\r\n\x00"):
+        raise AwsmError("This profile name cannot be passed to the shell hook.")
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "w") as file:
+        metadata = os.fstat(file.fileno())
+        if (
+            metadata.st_uid != os.getuid()
+            or metadata.st_nlink != 1
+            or metadata.st_mode & 0o077
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_size
+        ):
+            raise AwsmError("Unsafe shell-menu handoff file.")
+        file.write(name + "\n")
+
+
+def new_profile(args):
+    if not args.template:
+        choices = [
+            {"id": name, "cells": (name, description)}
+            for name, description in TEMPLATES.items()
+        ]
+        choices.sort(key=lambda item: item["id"] != "session")
+        args.template = select_menu(
+            "New profile / authentication",
+            choices,
+            columns=("TEMPLATE", "USE FOR"),
+            description="Choose how this profile obtains AWS credentials.",
+        )
+        if args.template is None:
+            return
+    args.profile = args.profile or ask("Profile name")
+    setup_profile(args)
+
+
+def pause_menu():
+    print(
+        "\n" + paint("Press Enter to return to profiles...", "dim"),
+        end="",
+        file=sys.stderr,
+        flush=True,
+    )
+    input()
+
+
+def delete_menu(name):
+    choices = [
+        {
+            "id": "both",
+            "cells": (
+                "Config + saved credentials",
+                "Remove this profile from both local AWS files",
+            ),
+        },
+        {
+            "id": "config",
+            "cells": ("Config only", "Keep access keys and tokens in credentials"),
+        },
+        {"id": None, "cells": ("Cancel", "Keep this profile unchanged")},
+    ]
+    scope = select_menu(
+        f"Delete / {name}",
+        choices,
+        columns=("REMOVE", "EFFECT"),
+        description="Local files only. Shared SSO sessions and AWS resources are not deleted.",
+        initial=2,
+    )
+    if scope is None:
+        return
+    save_profile(name, {}, {}, replace=True, delete_scope=scope)
+    notice(
+        "success",
+        f"Removed {name!r} from {'config and credentials' if scope == 'both' else 'config only'}.",
+    )
+    if scope == "config":
+        notice(
+            "info",
+            "Saved credentials were kept; the profile may still appear in the list.",
+        )
+    if os.environ.get("AWS_PROFILE") == name:
+        notice(
+            "warning",
+            "Current terminal exports are unchanged. Use awsm off to clear them.",
+        )
+    pause_menu()
+
+
+def profile_menu(shell_output=None):
+    current = os.environ.get("AWS_PROFILE")
+    while True:
+        rows = profile_rows()
+        items = [
+            {
+                "id": ("profile", row["name"]),
+                "cells": (
+                    ("* " if row["selected"] else "  ") + row["name"],
+                    row["auth"],
+                    row["region"],
+                ),
+            }
+            for row in rows
+        ]
+        items.append({"id": ("new", None), "cells": ("+ New profile", "configure", "")})
+        initial = next(
+            (index for index, row in enumerate(rows) if row["name"] == current), 0
+        )
+        selected = select_menu(
+            "Profiles",
+            items,
+            columns=("PROFILE", "AUTH", "REGION"),
+            description="Choose a profile to see actions. * selected in your terminal.",
+            initial=initial,
+            shortcuts={"n": ("new", None), "r": ("refresh", None)},
+        )
+        if selected is None:
+            return
+        kind, name = selected
+        if kind == "refresh":
+            continue
+        if kind == "new":
+            try:
+                new_profile(parser().parse_args(["new"]))
+            except (AwsmError, ValueError, OSError, EOFError) as exc:
+                notice("error", str(exc), hint=getattr(exc, "hint", None))
+                pause_menu()
+            continue
+        current = name
+        action = select_menu(
+            name,
+            [
+                {
+                    "id": "login",
+                    "cells": (
+                        "Login / activate",
+                        "Sign in and use credentials in this terminal",
+                    ),
+                },
+                {
+                    "id": "print",
+                    "cells": (
+                        "Print credentials",
+                        "Show copyable exports: access key, secret, token",
+                    ),
+                },
+                {
+                    "id": "console",
+                    "cells": (
+                        "Open browser console",
+                        "Open the selected account or provider portal",
+                    ),
+                },
+                {
+                    "id": "delete",
+                    "cells": (
+                        "Delete profile",
+                        "Choose config only, or config + saved credentials",
+                    ),
+                },
+                {"id": None, "cells": ("Back", "Return to all profiles")},
+            ],
+            columns=("ACTION", "DESCRIPTION"),
+            description="Choose what to do with this saved profile.",
+        )
+        if action is None:
+            continue
+        try:
+            if action == "login":
+                notice("info", f"Signing in · {name}")
+                login_profile(name)
+                if shell_output:
+                    write_menu_selection(shell_output, name)
+                else:
+                    notice(
+                        "warning",
+                        "Signed in, but this process cannot activate its parent terminal.",
+                        hint='eval "$(command awsm init zsh)"; then run awsm again',
+                    )
+                return
+            if action == "delete":
+                delete_menu(name)
+                continue
+            if action == "print":
+                print(shell_exports(name, credentials(name)))
+            elif action == "console":
+                url = console_url(name)
+                if not webbrowser.open(url):
+                    raise AwsmError("Could not open the browser.")
+                notice("success", f"Opened browser console · {name}")
+        except (AwsmError, ValueError, KeyError, OSError) as exc:
+            notice("error", str(exc), hint=getattr(exc, "hint", None))
+        pause_menu()
 
 
 TEMPLATES = {
@@ -139,9 +715,18 @@ def profile_settings(name, config=None):
     section = "default" if name == "default" else f"profile {name}"
     stored = read_ini(aws_paths()[1])
     if section not in config and name not in stored:
-        raise AwsmError(
-            f"Unknown profile {name!r}. Run: awsm setup {shlex.quote(name)}"
+        suggestion = difflib.get_close_matches(
+            name,
+            ["profiles", "setup", "login", "console", "status", "templates"],
+            n=1,
+            cutoff=0.6,
         )
+        next_step = (
+            f"Did you mean awsm {suggestion[0]}?"
+            if suggestion
+            else f"Create it: awsm setup {shlex.quote(name)} · List profiles: awsm profiles"
+        )
+        raise AwsmError(f"Unknown profile {name!r}.", hint=next_step)
     profile = dict(config[section]) if section in config else {}
     if name in stored:
         profile.update(dict(stored[name]))
@@ -178,9 +763,28 @@ def update_section(text, section, updates):
     return text + ("\n" if text and not text.endswith("\n\n") else "") + block
 
 
-def save_profile(name, settings, secrets, *, replace=False, session=None):
+def remove_section(text, section):
+    headers = list(
+        re.finditer(r"^\[([^\]\r\n]+)\][ \t]*(?:[#;].*)?$", text, re.MULTILINE)
+    )
+    for index, header in enumerate(headers):
+        if header.group(1) == section:
+            end = headers[index + 1].start() if index + 1 < len(headers) else len(text)
+            return text[: header.start()] + text[end:]
+    return text
+
+
+def save_profile(
+    name, settings, secrets, *, replace=False, session=None, delete_scope=None
+):
     """Lock, back up and replace selected profile sections in standard AWS files."""
-    valid_name(name)
+    if delete_scope:
+        if not name or any(character in name for character in "\r\n\x00]"):
+            raise AwsmError("Invalid profile name for deletion.")
+    else:
+        valid_name(name)
+    if delete_scope not in (None, "both", "config"):
+        raise AwsmError("Delete scope must be config or both.")
     paths = aws_paths()
     if paths[0].resolve() == paths[1].resolve():
         raise AwsmError("AWS config and credentials must use different files.")
@@ -196,11 +800,17 @@ def save_profile(name, settings, secrets, *, replace=False, session=None):
         originals = [path.read_text() if path.exists() else "" for path in paths]
         configs = [read_ini(path) for path in paths]
         section = "default" if name == "default" else f"profile {name}"
+        if delete_scope and section not in configs[0] and name not in configs[1]:
+            raise AwsmError(f"Unknown profile {name!r}; nothing was deleted.")
         if (section in configs[0] or name in configs[1]) and not replace:
             raise AwsmError(
                 f"Profile {name!r} already exists. Use --replace to change its authentication."
             )
-        config_text = update_section(originals[0], section, settings)
+        config_text = (
+            remove_section(originals[0], section)
+            if delete_scope
+            else update_section(originals[0], section, settings)
+        )
         if session:
             session_name, session_settings = session
             valid_name(session_name)
@@ -218,7 +828,14 @@ def save_profile(name, settings, secrets, *, replace=False, session=None):
                 config_text = update_section(
                     config_text, session_section, session_settings
                 )
-        targets = [config_text, update_section(originals[1], name, secrets)]
+        stored_text = (
+            remove_section(originals[1], name)
+            if delete_scope == "both"
+            else originals[1]
+            if delete_scope == "config"
+            else update_section(originals[1], name, secrets)
+        )
+        targets = [config_text, stored_text]
         changed = [i for i in range(2) if originals[i] != targets[i]]
         backup_id = uuid.uuid4().hex
         staged = {}
@@ -272,13 +889,14 @@ def ask(label, value=None, *, secret=False, required=True, interactive=True):
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             try:
-                result = getpass.getpass(f"{label}: ")
+                prompt = f"{label} [hidden]" if interactive_stream() else label
+                result = getpass.getpass(paint(prompt, "cyan") + ": ")
             except getpass.GetPassWarning as exc:
                 raise AwsmError(
                     "A private terminal is needed for secret entry. Use --from-env for automation."
                 ) from exc
     else:
-        print(f"{label}: ", end="", file=sys.stderr, flush=True)
+        print(paint(label, "cyan") + ": ", end="", file=sys.stderr, flush=True)
         result = input()
     if not result and required:
         raise AwsmError(f"{label} is required.")
@@ -289,13 +907,24 @@ def ask(label, value=None, *, secret=False, required=True, interactive=True):
 
 def setup_profile(args):
     name = valid_name(args.profile)
-    interactive = not args.non_interactive
+    prompting = not args.non_interactive
     template = args.template
     if not template:
         print("Available templates: " + ", ".join(TEMPLATES), file=sys.stderr)
-        template = ask("Template", interactive=interactive)
+        template = ask("Template", interactive=prompting)
     if template not in TEMPLATES:
         raise AwsmError(f"Unknown template {template!r}.")
+    if interactive_stream():
+        notice("info", f"Set up {template} profile · {name}")
+        if template in ("access-key", "session"):
+            print(
+                "  "
+                + paint(
+                    "Secret inputs are hidden. Paste each value, then press Enter.",
+                    "dim",
+                ),
+                file=sys.stderr,
+            )
     # Fail before requesting credentials when replacing an existing profile wasn't requested.
     config = read_config()
     stored = read_ini(aws_paths()[1])
@@ -303,7 +932,7 @@ def setup_profile(args):
     if (section in config or name in stored) and not args.replace:
         raise AwsmError(f"Profile {name!r} already exists. Use --replace to change it.")
     region = ask(
-        "AWS region (optional)", args.region, required=False, interactive=interactive
+        "AWS region (optional)", args.region, required=False, interactive=prompting
     )
     settings = {"output": "json"}
     if region:
@@ -312,7 +941,7 @@ def setup_profile(args):
     session = None
 
     def get(label, value=None, **kwargs):
-        return ask(label, value, interactive=interactive, **kwargs)
+        return ask(label, value, interactive=prompting, **kwargs)
 
     if template in ("access-key", "session"):
         for key, label in (
@@ -410,9 +1039,25 @@ def setup_profile(args):
         validate_https(args.console_url)
         settings["awsm_console_url"] = args.console_url
     save_profile(name, settings, secrets, replace=args.replace, session=session)
-    print(
-        f"Configured {name!r} using {template}. Activate with: awsm {shlex.quote(name)}"
-    )
+    if interactive(sys.stdout):
+        notice(
+            "success",
+            f"Saved profile · {name}",
+            hint=f"awsm {shlex.quote(name)}",
+            stream=sys.stdout,
+        )
+        print(
+            "  "
+            + paint(
+                "Standard AWS files updated; credentials were not printed.",
+                "dim",
+                sys.stdout,
+            )
+        )
+    else:
+        print(
+            f"Configured {name!r} using {template}. Activate with: awsm {shlex.quote(name)}"
+        )
     if args.login:
         login_profile(name)
 
@@ -514,8 +1159,22 @@ def credentials(name, login=False):
             capture=True,
         )
     except AwsmError as exc:
+        if any(
+            word in str(exc).lower()
+            for word in ("expired", "refresh failed", "sso session")
+        ):
+            profile, _ = profile_settings(name)
+            hint = (
+                f"awsm setup {shlex.quote(name)} --template session --replace"
+                if profile_type(profile) == "session"
+                else f"awsm {shlex.quote(name)} --login"
+            )
+            raise AwsmError(
+                f"Sign-in or session expired for {name!r}.", hint=hint
+            ) from exc
         raise AwsmError(
-            f"{exc}\nCheck configuration with: awsm profiles; login if needed: awsm login {shlex.quote(name)}"
+            str(exc),
+            hint=f"awsm profiles · Sign in if needed: awsm {shlex.quote(name)} --login",
         ) from exc
     try:
         data = json.loads(raw)
@@ -715,22 +1374,64 @@ def shell_init():
 awsm() {
   local _awsm_exports
   case "${1:-}" in
+    '')
+      local _awsm_choice _awsm_profile _awsm_status
+      _awsm_choice=$(mktemp "${TMPDIR:-/tmp}/awsm-choice.XXXXXXXX") || return $?
+      if __AWSM__ menu --shell-output "$_awsm_choice"; then
+        _awsm_profile=$(cat "$_awsm_choice") || { rm -f "$_awsm_choice"; return 1; }
+        rm -f "$_awsm_choice"
+        if [ -n "$_awsm_profile" ]; then
+          _awsm_exports=$(__AWSM__ use --shell-hook "$_awsm_profile") || return $?
+          eval "$_awsm_exports" || return $?
+          __AWSM__ _active
+        fi
+      else
+        _awsm_status=$?
+        rm -f "$_awsm_choice"
+        return "$_awsm_status"
+      fi
+      ;;
     use|activate)
       shift
       _awsm_exports=$(__AWSM__ use --shell-hook "$@") || return $?
-      eval "$_awsm_exports"
+      eval "$_awsm_exports" || return $?
+      __AWSM__ _active
       ;;
     off|deactivate)
       shift
       _awsm_exports=$(__AWSM__ off "$@") || return $?
-      eval "$_awsm_exports"
+      eval "$_awsm_exports" || return $?
+      __AWSM__ _inactive
       ;;
-    ''|-*|print|console|login|logout|profiles|status|init|setup|configure|templates|token)
+    --no-color)
+      shift
+      NO_COLOR=1 awsm "$@"
+      ;;
+    --color|--color=*)
+      local _awsm_color
+      case "$1" in
+        --color=*) _awsm_color="${1#*=}"; shift ;;
+        *)
+          if [ "$#" -lt 2 ]; then
+            __AWSM__ "$@"
+            return $?
+          fi
+          _awsm_color="$2"
+          shift 2
+          ;;
+      esac
+      case "$_awsm_color" in
+        auto|always|never) AWSM_COLOR="$_awsm_color" awsm "$@" ;;
+        *) __AWSM__ --color "$_awsm_color" "$@" ;;
+      esac
+      ;;
+    -*|menu|new|print|console|login|logout|profile|profiles|list|ls|status|init|setup|configure|templates|token)
       __AWSM__ "$@"
       ;;
     *)
       _awsm_exports=$(__AWSM__ use --shell-hook "$@") || return $?
-      eval "$_awsm_exports"
+      eval "$_awsm_exports" || return $?
+      __AWSM__ _active
       ;;
   esac
 }
@@ -743,7 +1444,21 @@ def parser():
         epilog="Shortcut: awsm PROFILE is equivalent to awsm use PROFILE.",
     )
     p.add_argument("--version", action="version", version=f"awsm {__version__}")
+    p.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        help="Color mode; put before the command (default: auto)",
+    )
+    p.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors (also respects NO_COLOR)",
+    )
     commands = p.add_subparsers(dest="command", required=True)
+    menu = commands.add_parser(
+        "menu", help="Browse profiles and choose actions with the keyboard"
+    )
+    menu.add_argument("--shell-output", help=argparse.SUPPRESS)
     for name in ("use", "print", "login", "console", "status"):
         descriptions = {
             "use": "Activate a profile with the shell hook; otherwise print exports",
@@ -768,6 +1483,10 @@ def parser():
             )
         if name == "print":
             cmd.add_argument("--format", choices=("shell", "json"), default="shell")
+        if name == "status":
+            cmd.add_argument(
+                "--format", choices=("auto", "text", "json"), default="auto"
+            )
         if name == "console":
             cmd.add_argument(
                 "--url",
@@ -781,14 +1500,25 @@ def parser():
                 "--portal-url",
                 help="AWS access portal URL, if config uses an issuer URL",
             )
-    commands.add_parser("profiles", help="List profiles and their authentication types")
+    profiles = commands.add_parser(
+        "profiles",
+        aliases=["profile", "list", "ls"],
+        help="List profiles and their authentication types",
+    )
+    profiles.add_argument(
+        "--format", choices=("auto", "table", "tsv", "json"), default="auto"
+    )
     commands.add_parser("templates", help="List quick-setup profile templates")
     setup = commands.add_parser(
         "setup",
-        aliases=["configure"],
+        aliases=["configure", "new"],
         help="Create or replace a profile in standard AWS files",
     )
-    setup.add_argument("profile", help="Profile name, including default")
+    setup.add_argument(
+        "profile",
+        nargs="?",
+        help="Profile name, including default; new can prompt for it",
+    )
     setup.add_argument("--template", choices=tuple(TEMPLATES))
     setup.add_argument("--region")
     setup.add_argument(
@@ -857,6 +1587,48 @@ def parser():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    mode = None
+    while argv:
+        if argv[0] == "--no-color":
+            mode = "never"
+            argv.pop(0)
+        elif argv[0] == "--color" or argv[0].startswith("--color="):
+            option = argv.pop(0)
+            if "=" in option:
+                mode = option.split("=", 1)[1]
+            elif argv:
+                mode = argv.pop(0)
+            else:
+                parser().error("--color requires auto, always, or never")
+            if mode not in ("auto", "always", "never"):
+                parser().error("--color requires auto, always, or never")
+        else:
+            break
+    token = COLOR_MODE.set(mode)
+    try:
+        return run(argv)
+    finally:
+        COLOR_MODE.reset(token)
+
+
+def run(argv):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        if (
+            interactive(sys.stdin)
+            and interactive(sys.stdout)
+            and os.environ.get("TERM") != "dumb"
+        ):
+            argv = ["menu"]
+        else:
+            welcome()
+            return 0
+    if argv == ["_active"]:
+        active_summary()
+        return 0
+    if argv == ["_inactive"]:
+        notice("success", "Terminal credentials cleared.")
+        return 0
     known = {
         "use",
         "print",
@@ -864,6 +1636,9 @@ def main(argv=None):
         "login",
         "logout",
         "profiles",
+        "profile",
+        "list",
+        "ls",
         "status",
         "init",
         "off",
@@ -871,6 +1646,8 @@ def main(argv=None):
         "configure",
         "templates",
         "token",
+        "menu",
+        "new",
     }
     if argv and argv[0] in ("activate", "deactivate"):
         argv[0] = {"activate": "use", "deactivate": "off"}[argv[0]]
@@ -881,32 +1658,52 @@ def main(argv=None):
     try:
         if args.command == "init":
             print(shell_init(), end="")
+        elif args.command == "menu":
+            if (
+                interactive(sys.stdin)
+                and interactive(sys.stdout)
+                and os.environ.get("TERM") != "dumb"
+            ):
+                profile_menu(args.shell_output)
+            elif args.shell_output:
+                welcome()
+            else:
+                raise AwsmError(
+                    "This menu needs an interactive terminal.", hint="awsm profiles"
+                )
         elif args.command == "templates":
+            if interactive(sys.stdout):
+                print(paint("Profile templates", "bold", sys.stdout) + "\n")
             for key, description in TEMPLATES.items():
-                print(f"{key:15} {description}")
-        elif args.command in ("setup", "configure"):
+                print(f"{paint(key.ljust(15), 'cyan', sys.stdout)} {description}")
+        elif args.command in ("setup", "configure", "new"):
             if not 900 <= args.duration <= 129600:
                 raise AwsmError("Duration must be between 900 and 129600 seconds.")
-            setup_profile(args)
+            if args.command == "new":
+                new_profile(args)
+            elif not args.profile:
+                raise AwsmError(
+                    "A profile name is required.",
+                    hint="awsm new or awsm setup PROFILE --template session",
+                )
+            else:
+                setup_profile(args)
         elif args.command == "token":
             if not 900 <= args.duration <= 129600:
                 raise AwsmError("Duration must be between 900 and 129600 seconds.")
             mfa_token(args)
         elif args.command == "off":
             print("unset " + " ".join(SESSION_VARS))
-        elif args.command == "profiles":
-            config = read_config()
-            names = {
-                "default" if section == "default" else section[8:]
-                for section in config.sections()
-                if section == "default" or section.startswith("profile ")
-            }
-            names.update(read_ini(aws_paths()[1]).sections())
-            for label in sorted(names):
-                entry, _ = profile_settings(label, config)
-                print(f"{label}\t{profile_type(entry)}\t{entry.get('region', '-')}")
+        elif args.command in ("profiles", "profile", "list", "ls"):
+            list_profiles(args.format)
         elif args.command == "login":
+            notice("info", f"Signing in · {name}")
             login_profile(name)
+            notice(
+                "success",
+                f"Sign-in step complete · {name}",
+                hint=f"awsm {shlex.quote(name)}",
+            )
         elif args.command == "logout":
             if args.profile:
                 profile, _ = profile_settings(name)
@@ -925,6 +1722,8 @@ def main(argv=None):
                 "Requested login cache cleared (SSO logout is global). Run awsm off to clear shell credentials."
             )
         elif args.command in ("use", "print"):
+            if args.command == "use":
+                notice("info", f"Loading credentials · {name}")
             data = credentials(name, login=args.login)
             if args.command == "print" and args.format == "json":
                 print(
@@ -945,9 +1744,10 @@ def main(argv=None):
             else:
                 print(shell_exports(name, data))
             if args.command == "use" and not args.shell_hook:
-                print(
-                    'To activate in this shell, first run: eval "$(awsm init zsh)" (or bash)',
-                    file=sys.stderr,
+                notice(
+                    "warning",
+                    "Exports printed; shell activation is not enabled.",
+                    hint='eval "$(awsm init zsh)"  # use bash for a bash terminal',
                 )
         elif args.command == "console":
             url = console_url(name, args.destination, args.portal_url)
@@ -957,6 +1757,8 @@ def main(argv=None):
                 raise AwsmError(
                     f"Could not open a browser. Open this URL manually:\n{url}"
                 )
+            else:
+                notice("success", f"Opened browser console · {name}")
         elif args.command == "status":
             explicit = args.profile is not None
             call = ["sts", "get-caller-identity", "--output", "json"]
@@ -964,31 +1766,49 @@ def main(argv=None):
                 call += ["--profile", name]
             raw = aws(call, capture=True, clean=explicit)
             identity = json.loads(raw)
-            print(
-                json.dumps(
-                    {
-                        "profile": name,
-                        "credential_source": "profile"
-                        if explicit
-                        else (
-                            "environment"
-                            if os.environ.get("AWS_ACCESS_KEY_ID")
-                            else "AWS credential chain"
-                        ),
-                        "account": identity["Account"],
-                        "arn": identity["Arn"],
-                        "expiration": None
-                        if explicit
-                        else os.environ.get("AWS_CREDENTIAL_EXPIRATION"),
-                    },
-                    indent=2,
-                )
-            )
+            result = {
+                "profile": name,
+                "credential_source": "profile"
+                if explicit
+                else (
+                    "environment"
+                    if os.environ.get("AWS_ACCESS_KEY_ID")
+                    else "AWS credential chain"
+                ),
+                "account": identity["Account"],
+                "arn": identity["Arn"],
+                "expiration": None
+                if explicit
+                else os.environ.get("AWS_CREDENTIAL_EXPIRATION"),
+            }
+            if args.format == "text" or (
+                args.format == "auto" and interactive(sys.stdout)
+            ):
+                notice("success", f"AWS identity · {name}", stream=sys.stdout)
+                for label, value in (
+                    ("Account", result["account"]),
+                    ("Identity", result["arn"]),
+                    ("Source", result["credential_source"]),
+                ):
+                    print(
+                        f"  {paint(label.ljust(9), 'dim', sys.stdout)} {paint(value, 'cyan', sys.stdout)}"
+                    )
+                if expiry_text(result["expiration"]):
+                    print(
+                        "  "
+                        + paint(expiry_text(result["expiration"]), "dim", sys.stdout)
+                    )
+            else:
+                print(json.dumps(result, indent=2))
     except (AwsmError, ValueError, KeyError, OSError, EOFError) as exc:
-        print(f"awsm: {exc}", file=sys.stderr)
+        notice(
+            "error",
+            str(exc) or "Input ended before setup was complete.",
+            hint=getattr(exc, "hint", None),
+        )
         return 1
     except KeyboardInterrupt:
-        print("\nawsm: cancelled", file=sys.stderr)
+        notice("warning", "Cancelled. Existing terminal credentials were preserved.")
         return 130
     return 0
 

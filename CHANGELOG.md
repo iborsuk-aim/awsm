@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0 — 2026-12-21
+
+- Open a keyboard-driven profile table when running `awsm` interactively.
+- Add searchable profile/action/template pickers with arrow keys, Enter, Esc,
+  new-profile and refresh shortcuts, paging, and terminal-resize handling.
+- Add login/activation, credential printing, browser access, and profile deletion
+  actions for a selected profile.
+- Let deletion remove config only, or config plus saved credentials; keep backups,
+  shared SSO sessions, and unrelated profiles.
+- Add `awsm new` with a selectable authentication template and hidden inputs.
+- Transfer only the selected profile name to the shell hook for activation.
+- Keep noninteractive commands and machine-readable output available.
+
+## 0.3.0 — 2026-12-21
+
+- Add automatic terminal colors, explicit color controls, and `NO_COLOR` support.
+- Show a readable profile table with the selected profile marked, while keeping
+  TSV/JSON output available for scripts.
+- Add `profile`, `list`, and `ls` aliases and a no-argument quick-start screen.
+- Confirm shell activation and deactivation with credential-free status messages.
+- Add concise expired-login errors, next-step hints, and command typo suggestions.
+- Label hidden secret prompts and improve setup completion and identity output.
+- Keep credential exports, process JSON, shell initialization, and console URLs
+  free of decorative stdout output, even when colors are forced.
+
 ## 0.2.0 — 2026-12-21
 
 - Generalize activation to AWS CLI credential providers, including long-term keys

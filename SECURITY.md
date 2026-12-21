@@ -8,7 +8,7 @@ minimal issue asking for a private contact channel, without including exploit
 details or credentials. Never attach AWS access keys, session tokens, cached
 SSO files, or terminal output containing credentials to a public issue.
 
-Version 0.2.x is the current supported release line. This is a community project
+Version 0.4.x is the current supported release line. This is a community project
 with no guaranteed response time or security support SLA.
 
 ## Credential handling
@@ -46,5 +46,10 @@ with no guaranteed response time or security support SLA.
   previously issued temporary credentials or signs your browser out.
 
 Only evaluate `awsm init` output from a checkout or installation you trust.
+The interactive menu's shell handoff uses a private temporary file containing
+only a profile name. The shell then obtains and quotes credentials through the
+usual export path. The handoff is never evaluated as shell code. Menu deletion
+requires choosing config-only or both-files scope; Cancel is the initial choice.
+Removing a saved profile is a local-file operation, not AWS credential revocation.
 Terminal exports remain active until overwritten, cleared, expired, or the
 terminal exits. The CLI has no background refresh daemon.
