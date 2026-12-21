@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "awsm-sso"
-version = "0.1.0"
-description = "AWS SSO sessions for your shell and browser"
+version = "0.2.0"
+description = "Quick AWS profile setup and terminal/browser sessions"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}

@@ -36,7 +36,8 @@ shellcheck --shell=bash /tmp/awsm-init.bash
 
 Describe the behavior change and how you verified it. Add regression tests for
 changes to credential handling, shell activation, config parsing, and console
-links. Keep the CLI runtime within Python's standard library. Do not introduce
+links, as well as profile setup, auth replacement, backups, and rollback.
+Keep the CLI runtime within Python's standard library. Do not introduce
 tests that require a live AWS account or read a developer's real AWS config.
 
 Shell output is an interface: stdout for `print`, `use`, `off`, and `init` must
@@ -44,6 +45,13 @@ contain only the requested machine-readable content. Diagnostics and login
 progress belong on stderr. Failed activation must preserve the previous shell
 environment. Quote every generated shell value; never evaluate AWS CLI output
 as code without parsing and rebuilding it first.
+
+Setup tests must override both `AWS_CONFIG_FILE` and
+`AWS_SHARED_CREDENTIALS_FILE`, as well as `HOME`, to a temporary directory.
+Use synthetic keys and tokens. Keep secret fields out of CLI arguments, config
+parse errors, and setup output. Credential-process JSON must remain compatible
+with AWS CLI/SDK consumers. New providers should normally delegate resolution to
+AWS CLI rather than implementing their own credential store.
 
 CI runs Ruff, shell lint, package validation, and the test suite on Linux/macOS
 with Python 3.10 through 3.14. Coverage is reported for review; there is currently

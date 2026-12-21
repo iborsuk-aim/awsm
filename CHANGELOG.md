@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 — 2026-12-21
+
+- Generalize activation to AWS CLI credential providers, including long-term keys
+  without session tokens and profiles defined only in the credentials file.
+- Add interactive `setup`/`configure` and nine quick profile templates.
+- Write standard AWS config and credential files with private permissions,
+  backups, profile-specific replacement, file locking, and error rollback.
+- Add session-token import from environment and MFA `GetSessionToken` profiles.
+- Dispatch browser login for SSO and native AWS CLI console-login profiles.
+- Open role/federated-user consoles through AWS federation and support explicit
+  provider portal URLs.
+- Expand tests for persistence, provider switching, MFA, and credential handling.
+
 ## 0.1.0 — 2026-12-21
 
 Initial public version.
