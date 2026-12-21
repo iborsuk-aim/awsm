@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "awsm-sso"
+version = "0.1.0"
+description = "AWS SSO sessions for your shell and browser"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Environment :: Console",
+  "Operating System :: POSIX",
+]
+
+[project.scripts]
+awsm = "awsm:main"
+
+[project.optional-dependencies]
+dev = ["ruff==0.17.8", "coverage>=7,<8", "build>=1.2,<2", "twine>=6,<7"]
+
+[project.urls]
+Homepage = "https://github.com/iborsuk-aim/awsm"
+Issues = "https://github.com/iborsuk-aim/awsm/issues"
+Changelog = "https://github.com/iborsuk-aim/awsm/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+py-modules = ["awsm"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+extend-exclude = ["build", "dist"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.coverage.run]
+source = ["awsm"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

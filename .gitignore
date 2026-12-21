@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.DS_Store
+.env
+.env.*
+.aws/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.ruff_cache/
