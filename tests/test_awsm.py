@@ -278,6 +278,68 @@ class AwsmTests(unittest.TestCase):
             self.assertEqual(awsm.main(["console", "dev"]), 1)
         self.assertIn("Open this URL manually", error.getvalue())
 
+    def test_profile_first_login_resolves_credentials_after_sign_in(self):
+        with (
+            patch.object(awsm, "credentials", return_value=DATA) as resolve,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(awsm.main(["dev", "login"]), 0)
+        resolve.assert_called_once_with("dev", login=True)
+
+    def test_profile_first_print_is_clean_and_does_not_sign_in(self):
+        output = io.StringIO()
+        with (
+            patch.object(awsm, "credentials", return_value=DATA) as resolve,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(awsm.main(["dev", "print", "--format", "json"]), 0)
+        resolve.assert_called_once_with("dev", login=False)
+        self.assertEqual(
+            json.loads(output.getvalue())["AccessKeyId"], DATA["AccessKeyId"]
+        )
+
+    def test_profile_first_browser_and_alias(self):
+        for argv in (["dev", "browser"], ["dev", "console"], ["browser", "dev"]):
+            with (
+                self.subTest(argv=argv),
+                patch("webbrowser.open", return_value=True) as opened,
+                patch.object(awsm, "credentials") as resolve,
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(awsm.main(argv), 0)
+                self.assertIn("account_id=123456789012", opened.call_args.args[0])
+                resolve.assert_not_called()
+
+    def test_profile_first_unknown_action_fails_without_loading_credentials(self):
+        with (
+            patch.object(awsm, "credentials") as resolve,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as exc,
+        ):
+            awsm.main(["dev", "browzer"])
+        self.assertEqual(exc.exception.code, 2)
+        resolve.assert_not_called()
+
+    def test_profile_first_delete_requires_tty_and_keeps_files(self):
+        path = Path(os.environ["AWS_CONFIG_FILE"])
+        before = path.read_bytes()
+        with (
+            redirect_stderr(io.StringIO()),
+            patch.object(awsm, "interactive", return_value=False),
+        ):
+            self.assertEqual(awsm.main(["dev", "delete"]), 1)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_profile_first_delete_opens_scope_selector(self):
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}),
+            patch.object(awsm, "interactive", return_value=True),
+            patch.object(awsm, "delete_menu") as delete,
+        ):
+            self.assertEqual(awsm.main(["dev", "delete"]), 0)
+        delete.assert_called_once_with("dev", pause=False)
+
     def make_fake_aws(self):
         fake = self.root / "aws"
         fake.write_text(
@@ -337,6 +399,26 @@ awsm print dev >/dev/null || exit 16
 test "$AWS_ACCESS_KEY_ID" = EXAMPLE_ACCESS_KEY || exit 17
 awsm off || exit 18
 test -z "${AWS_ACCESS_KEY_ID-}${AWS_PROFILE-}${AWSM_PROFILE-}${AWS_REGION-}" || exit 19
+""",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_profile_first_shell_login_activates_and_print_preserves_environment(self):
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                result = self.run_shell(
+                    shell,
+                    """awsm dev print --format json >/dev/null || exit 10
+test "$AWS_ACCESS_KEY_ID" = OLD_ACCESS || exit 11
+awsm dev login || exit 12
+test "$AWS_PROFILE" = dev || exit 13
+test "$AWS_ACCESS_KEY_ID" = EXAMPLE_ACCESS_KEY || exit 14
+test ! -e should-not-exist || exit 15
+awsm prod login >/dev/null 2>&1 && exit 16
+test "$AWS_PROFILE" = dev || exit 17
+awsm dev use || exit 18
+awsm dev browzer >/dev/null 2>&1 && exit 19
+test "$AWS_PROFILE" = dev || exit 20
 """,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
